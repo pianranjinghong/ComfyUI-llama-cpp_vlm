@@ -1466,6 +1466,8 @@ class llama_cpp_instruct_adv:
                 "parameters": ("LLAMACPPARAMS",),
                 "images": ("IMAGE",),
                 "queue_handler": (any_type, {}),
+                # 可选的 Agent Skill 内容输入；不连接时不影响原有工作流。
+                "skill_prompt": ("STRING", {"default": "", "multiline": True}),
             },
         }
 
@@ -1477,7 +1479,7 @@ class llama_cpp_instruct_adv:
 
     def process(self, llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode,
                 max_frames, max_size, seed, force_offload,
-                parameters=None, images=None, queue_handler=None):
+                parameters=None, images=None, queue_handler=None, skill_prompt=""):
         config = llama_model
         if LLAMA_CPP_STORAGE.llm is None or LLAMA_CPP_STORAGE.current_config != config:
             print("[llama-cpp_vlm] Model not loaded or config changed. Loading...")
@@ -1504,7 +1506,20 @@ class llama_cpp_instruct_adv:
         reasoning_budget = _resolve_runtime_reasoning_budget(_parameters, default_enabled=False)
 
         video_input = inference_mode == "video"
-        system_prompts = "请将输入的图片序列当做视频而不是静态帧序列, " + system_prompt if video_input else system_prompt
+
+        # 将原 system_prompt 与 Skill 指令合并。
+        # 保留原有视频模式提示，并确保未连接 Skill 时行为与旧版本一致。
+        base_system_prompt = (system_prompt or "").strip()
+        skill_prompt = (skill_prompt or "").strip()
+        prompt_parts = []
+        if base_system_prompt:
+            prompt_parts.append(base_system_prompt)
+        if skill_prompt:
+            prompt_parts.append("## Agent Skill Instructions\n" + skill_prompt)
+        system_prompts = "\n\n".join(prompt_parts)
+        if video_input:
+            video_instruction = "请将输入的图片序列当做视频而不是静态帧序列。"
+            system_prompts = (video_instruction + "\n\n" + system_prompts).strip()
 
         messages = []
         if system_prompts.strip():
@@ -2103,6 +2118,212 @@ class PromptEnhancerPreset:
         return (preset_map[preset],)
 
 
+# ============================================================
+# Local Agent Skill Loader
+# ============================================================
+# 扫描插件目录/skills 下的所有 Markdown 文件（递归）。
+# references 目录中的 Markdown 仅作为参考资料，不作为独立 Skill。
+SKILLS_DIR = os.path.join(NODE_DIR, "skills")
+
+
+def _is_inside_directory(parent, child):
+    """判断 child 是否位于 parent 内（包含 parent 本身）。"""
+    try:
+        return os.path.commonpath([os.path.realpath(parent), os.path.realpath(child)]) == os.path.realpath(parent)
+    except (ValueError, OSError):
+        return False
+
+
+def _scan_local_skills():
+    """递归扫描 skills 下的 .md 文件，返回相对路径作为下拉菜单选项。
+
+    示例：
+        skills/image_prompt.md                 -> image_prompt.md
+        skills/photo/image_prompt.md           -> photo/image_prompt.md
+        skills/photography/SKILL.md            -> photography/SKILL.md
+
+    任何名为 references 的目录均跳过，避免将参考文档误识别为 Skill。
+    """
+    skills = []
+    try:
+        if not os.path.isdir(SKILLS_DIR):
+            return ["None"]
+
+        root = os.path.realpath(SKILLS_DIR)
+        for current_dir, dirnames, filenames in os.walk(root, followlinks=False):
+            # 不进入 references、隐藏目录及符号链接目录。
+            dirnames[:] = sorted(
+                [d for d in dirnames
+                 if d.casefold() != "references"
+                 and not d.startswith(".")
+                 and not os.path.islink(os.path.join(current_dir, d))],
+                key=str.casefold,
+            )
+
+            for filename in filenames:
+                if filename.startswith(".") or not filename.lower().endswith(".md"):
+                    continue
+                full_path = os.path.join(current_dir, filename)
+                if os.path.islink(full_path) or not os.path.isfile(full_path):
+                    continue
+                if not _is_inside_directory(root, full_path):
+                    continue
+                relative_path = os.path.relpath(full_path, root).replace(os.sep, "/")
+                skills.append(relative_path)
+
+    except OSError as exc:
+        print(f"[llama-cpp-vlm] Cannot scan skills directory: {exc}")
+
+    return ["None"] + sorted(set(skills), key=str.casefold)
+
+
+class LocalSkillLoader:
+    """从 skills 目录递归选择一个 Markdown Skill，并可选加载其 references 文件。
+
+    下拉菜单中的值是相对于 skills 根目录的 Markdown 文件路径。
+    references 路径相对于所选 Markdown 文件所在目录，例如：
+        references/visual_rules.md
+        references/camera_terms.md
+
+    因此既支持传统的 <skill-name>/SKILL.md 结构，也支持直接放在
+    skills 根目录或任意子目录中的 .md 文件。
+    """
+
+    MAX_SKILL_BYTES = 1 * 1024 * 1024
+    MAX_REFERENCE_FILE_BYTES = 2 * 1024 * 1024
+    MAX_TOTAL_REFERENCE_BYTES = 8 * 1024 * 1024
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "skill": (_scan_local_skills(),),
+            },
+            "optional": {
+                "reference_files": ("STRING", {
+                    "default": "",
+                    "multiline": True,
+                    "placeholder": "相对于所选 md 文件目录的路径，每行一个，例如：references/visual_rules.md",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("skill_prompt",)
+    FUNCTION = "load_skill"
+    CATEGORY = "llama-cpp-vlm/Skills"
+
+    @staticmethod
+    def _read_utf8_text(file_path, max_bytes):
+        file_size = os.path.getsize(file_path)
+        if file_size > max_bytes:
+            raise ValueError(
+                f"File is too large ({file_size} bytes; limit is {max_bytes} bytes): {file_path}"
+            )
+        try:
+            with open(file_path, "r", encoding="utf-8-sig") as f:
+                return f.read().strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"Cannot decode {file_path}. Please save it as UTF-8."
+            ) from exc
+
+    @staticmethod
+    def _parse_reference_paths(reference_files):
+        if not reference_files:
+            return []
+        raw_items = reference_files.replace(",", "\n").splitlines()
+        paths = []
+        seen = set()
+        for item in raw_items:
+            item = item.strip().strip('"').strip("'")
+            if not item or item.startswith("#"):
+                continue
+            normalized = item.replace("\\", "/")
+            if normalized not in seen:
+                seen.add(normalized)
+                paths.append(normalized)
+        return paths
+
+    def load_skill(self, skill, reference_files=""):
+        if not skill or skill == "None":
+            if reference_files and reference_files.strip():
+                raise ValueError("Please select a Skill before loading reference files.")
+            return ("",)
+
+        # skill 是下拉菜单提供的相对路径；拒绝绝对路径和目录穿越。
+        relative_skill_path = skill.replace("\\", "/")
+        if os.path.isabs(relative_skill_path) or ".." in relative_skill_path.split("/"):
+            raise ValueError(f"Invalid Skill path: {skill!r}")
+
+        root = os.path.realpath(SKILLS_DIR)
+        skill_file = os.path.realpath(os.path.join(root, *relative_skill_path.split("/")))
+        if not _is_inside_directory(root, skill_file):
+            raise ValueError(f"Skill path is outside the skills directory: {skill!r}")
+        if not os.path.isfile(skill_file) or not skill_file.lower().endswith(".md"):
+            raise FileNotFoundError(f"Skill Markdown file does not exist: {skill_file}")
+
+        content = self._read_utf8_text(skill_file, self.MAX_SKILL_BYTES)
+        if not content:
+            raise ValueError(f"Skill file is empty: {skill_file}")
+
+        prompt_parts = [
+            f"<!-- Local Skill: {relative_skill_path} -->\n\n{content}"
+        ]
+        skill_dir = os.path.dirname(skill_file)
+        requested_paths = self._parse_reference_paths(reference_files)
+        total_reference_bytes = 0
+        loaded_references = []
+
+        for relative_path in requested_paths:
+            # 参考资料路径相对于当前 Skill Markdown 文件所在目录。
+            if os.path.isabs(relative_path):
+                raise ValueError(
+                    f"Reference path must be relative to the selected Skill file: {relative_path}"
+                )
+            if ".." in relative_path.replace("\\", "/").split("/"):
+                raise ValueError(f"Reference path traversal is not allowed: {relative_path}")
+
+            candidate = os.path.realpath(
+                os.path.join(skill_dir, *relative_path.replace("\\", "/").split("/"))
+            )
+            if not _is_inside_directory(skill_dir, candidate):
+                raise ValueError(f"Reference path is outside the Skill directory: {relative_path}")
+            if not os.path.isfile(candidate):
+                raise FileNotFoundError(f"Reference file does not exist: {relative_path}")
+            if not candidate.lower().endswith((".md", ".txt", ".rst")):
+                raise ValueError(f"Unsupported reference file type: {relative_path}")
+
+            file_size = os.path.getsize(candidate)
+            total_reference_bytes += file_size
+            if total_reference_bytes > self.MAX_TOTAL_REFERENCE_BYTES:
+                raise ValueError(
+                    "Total reference files exceed the 8 MiB limit. Load fewer or smaller files."
+                )
+
+            reference_content = self._read_utf8_text(
+                candidate, self.MAX_REFERENCE_FILE_BYTES
+            )
+            if not reference_content:
+                print(f"[llama-cpp-vlm] Skipping empty reference: {relative_path}")
+                continue
+
+            loaded_references.append(relative_path)
+            prompt_parts.append(
+                f"\n\n---\n## Reference: {relative_path}\n\n{reference_content}"
+            )
+
+        if loaded_references:
+            print(
+                f"[llama-cpp-vlm] Loaded Skill '{relative_skill_path}' with references: "
+                + ", ".join(loaded_references)
+            )
+        else:
+            print(f"[llama-cpp-vlm] Loaded Skill: {relative_skill_path} (no references selected)")
+
+        return ("".join(prompt_parts),)
+
+
 NODE_CLASS_MAPPINGS = {
     "llama_cpp_model_loader": llama_cpp_model_loader,
     "llama_cpp_instruct_adv": llama_cpp_instruct_adv,
@@ -2116,6 +2337,7 @@ NODE_CLASS_MAPPINGS = {
     "parse_json_node": parse_json_node,
     "remove_code_block": remove_code_block,
     "PromptEnhancerPreset": PromptEnhancerPreset,
+    "LocalSkillLoader": LocalSkillLoader,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2131,4 +2353,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "parse_json_node": "Parse JSON",
     "remove_code_block": "Unpack Code Block",
     "PromptEnhancerPreset": "Prompt Enhancer Preset",
+    "LocalSkillLoader": "Local Skill Loader",
 }
