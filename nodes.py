@@ -15,13 +15,21 @@ from PIL import Image, ImageDraw
 from scipy.ndimage import gaussian_filter
 from .support.cqdm import cqdm
 from .support.gguf_layers import get_layer_count
-from .support.prompt_enhancer_preset import *
 
 import folder_paths
 import comfy.model_management as mm
 import comfy.utils
 
 from llama_cpp import Llama
+
+# llama-cpp-python >= 0.3.48 提供统一的 stateful speculative API。
+# 旧版环境下保持节点可导入；只有用户实际启用 speculative 时才报版本错误。
+try:
+    from llama_cpp.llama_speculative import SpecConfig, SpeculativeType
+except ImportError:
+    SpecConfig = None
+    SpeculativeType = None
+
 # 导入多模态模块
 import llama_cpp.llama_multimodal as mtmd_module
 from llama_cpp.llama_multimodal import GenericMTMDChatHandler, MTMDChatHandler
@@ -49,6 +57,174 @@ jinja_files = [f for f in os.listdir(JINJA_DIR) if f.endswith('.jinja')]
 JINJA_FILE_LIST = ["None"] + jinja_files
 
 chat_handlers = ["None", "Generic MTMD"] + BUILTIN_CHAT_FORMATS
+
+# 本节点只暴露与当前“图片反推 / 文字扩写”直接相关、且由
+# llama-cpp-python 原生 SpecConfig 提供的 speculative 模式。
+# MTMD 当前支持 N-gram K / K4V；MTP / DFlash 系列由底层明确拒绝，
+# 因此这里不实现任何节点侧 speculative engine。
+SPECULATIVE_MODES = ["Disabled", "MTP", "N-gram K", "N-gram K4V"]
+
+
+# ================== GGUF MTP 自动检测 ==================
+# llama.cpp 当前通过 <architecture>.nextn_predict_layers 标记模型是否包含
+# NextN/MTP prediction layers。这里仅解析 GGUF 的“元数据区”，不会加载权重，
+# 因此可以在 Llama 实例创建前快速判断 MTP 是否可用。
+# 参考：llama.cpp 的 GGUF metadata key 为 {arch}.nextn_predict_layers。
+#
+# 该实现不依赖可选的 gguf Python 包，避免 ComfyUI 环境因缺少 gguf-py 而无法启动。
+import struct
+
+_GGUF_TYPE_UINT8 = 0
+_GGUF_TYPE_INT8 = 1
+_GGUF_TYPE_UINT16 = 2
+_GGUF_TYPE_INT16 = 3
+_GGUF_TYPE_UINT32 = 4
+_GGUF_TYPE_INT32 = 5
+_GGUF_TYPE_FLOAT32 = 6
+_GGUF_TYPE_BOOL = 7
+_GGUF_TYPE_STRING = 8
+_GGUF_TYPE_ARRAY = 9
+_GGUF_TYPE_UINT64 = 10
+_GGUF_TYPE_INT64 = 11
+_GGUF_TYPE_FLOAT64 = 12
+
+
+def _gguf_read_string(f):
+    raw_len = f.read(8)
+    if len(raw_len) != 8:
+        raise ValueError("Unexpected EOF while reading GGUF string length")
+    length = struct.unpack("<Q", raw_len)[0]
+    if length > 16 * 1024 * 1024:
+        raise ValueError(f"Unreasonable GGUF string length: {length}")
+    raw = f.read(length)
+    if len(raw) != length:
+        raise ValueError("Unexpected EOF while reading GGUF string")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _gguf_read_scalar(f, value_type):
+    fmt = {
+        _GGUF_TYPE_UINT8: "<B",
+        _GGUF_TYPE_INT8: "<b",
+        _GGUF_TYPE_UINT16: "<H",
+        _GGUF_TYPE_INT16: "<h",
+        _GGUF_TYPE_UINT32: "<I",
+        _GGUF_TYPE_INT32: "<i",
+        _GGUF_TYPE_FLOAT32: "<f",
+        _GGUF_TYPE_BOOL: "<?",
+        _GGUF_TYPE_UINT64: "<Q",
+        _GGUF_TYPE_INT64: "<q",
+        _GGUF_TYPE_FLOAT64: "<d",
+    }
+    if value_type == _GGUF_TYPE_STRING:
+        return _gguf_read_string(f)
+    if value_type == _GGUF_TYPE_ARRAY:
+        subtype_raw = f.read(4)
+        if len(subtype_raw) != 4:
+            raise ValueError("Unexpected EOF while reading GGUF array type")
+        subtype = struct.unpack("<I", subtype_raw)[0]
+        raw_len = f.read(8)
+        if len(raw_len) != 8:
+            raise ValueError("Unexpected EOF while reading GGUF array length")
+        length = struct.unpack("<Q", raw_len)[0]
+        # MTP detection不需要数组值；逐项跳过仍能保持文件指针正确。
+        if length > 10_000_000:
+            raise ValueError(f"Unreasonable GGUF array length: {length}")
+        for _ in range(length):
+            _gguf_read_scalar(f, subtype)
+        return None
+    fmt = fmt.get(value_type)
+    if fmt is None:
+        raise ValueError(f"Unsupported GGUF value type: {value_type}")
+    size = struct.calcsize(fmt)
+    raw = f.read(size)
+    if len(raw) != size:
+        raise ValueError("Unexpected EOF while reading GGUF scalar")
+    return struct.unpack(fmt, raw)[0]
+
+
+def _detect_mtp_in_gguf(model_path: str) -> dict:
+    """读取 GGUF 元数据并检测 nextn_predict_layers；失败时返回 unknown，而不是中断模型加载。"""
+    result = {
+        "supported": False,
+        "known": False,
+        "nextn_predict_layers": 0,
+        "architecture": None,
+        "metadata_key": None,
+        "error": None,
+    }
+    try:
+        with open(model_path, "rb") as f:
+            magic = f.read(4)
+            if magic != b"GGUF":
+                result["error"] = "not a GGUF file"
+                return result
+
+            version_raw = f.read(4)
+            counts_raw = f.read(16)
+            if len(version_raw) != 4 or len(counts_raw) != 16:
+                result["error"] = "truncated GGUF header"
+                return result
+
+            version = struct.unpack("<I", version_raw)[0]
+            if version not in (1, 2, 3):
+                result["error"] = f"unsupported GGUF version {version}"
+                return result
+
+            n_tensors, n_kv = struct.unpack("<QQ", counts_raw)
+            # 这里只关心 metadata，不读取 tensor-info。
+            del n_tensors
+            architecture = None
+            target_nextn_key = None
+            target_nextn = 0
+
+            for _ in range(n_kv):
+                key = _gguf_read_string(f)
+                value_type_raw = f.read(4)
+                if len(value_type_raw) != 4:
+                    raise ValueError("Unexpected EOF while reading GGUF metadata type")
+                value_type = struct.unpack("<I", value_type_raw)[0]
+                value = _gguf_read_scalar(f, value_type)
+
+                if key == "general.architecture" and isinstance(value, str):
+                    architecture = value
+                    result["architecture"] = value
+
+                # 不依赖 metadata 中 key 的排列顺序：官方 GGUF key 形式为
+                # <architecture>.nextn_predict_layers。这样即使 architecture 元数据
+                # 出现在该字段之后，也仍然能够检测到 MTP。
+                elif key.endswith(".nextn_predict_layers"):
+                    target_nextn_key = key
+                    try:
+                        target_nextn = int(value)
+                    except (TypeError, ValueError):
+                        target_nextn = 0
+                    if architecture is None and "." in key:
+                        architecture = key.rsplit(".", 1)[0]
+                        result["architecture"] = architecture
+
+            result["metadata_key"] = target_nextn_key
+            result["nextn_predict_layers"] = max(0, target_nextn)
+            result["supported"] = target_nextn > 0
+            result["known"] = True
+            return result
+    except Exception as e:
+        result["error"] = str(e)
+        return result
+
+
+def _detect_mtp_support(model_path: str) -> dict:
+    """公开给节点内部使用的 MTP 检测入口。"""
+    if not model_path or not os.path.isfile(model_path):
+        return {
+            "supported": False,
+            "known": False,
+            "nextn_predict_layers": 0,
+            "architecture": None,
+            "metadata_key": None,
+            "error": "file not found",
+        }
+    return _detect_mtp_in_gguf(model_path)
 
 
 class AnyType(str):
@@ -134,14 +310,18 @@ class LLAMA_CPP_STORAGE:
 
     @classmethod
     def load_model(cls, config):
+        # config 已经在 loader 中完成 JSON 合并；这里不再改变模型加载参数。
+        config = dict(config)
+
         model = config["model"]
         mmproj = config["mmproj"]
         chat_handler_choice = config["chat_handler"]
-        n_ctx = config["n_ctx"]
-        vram_limit = config["vram_limit"]
-        image_min_tokens = config.get("image_min_tokens", 1024)   # 默认1024
+        n_ctx = config.get("n_ctx", config.get("context_size", 16384))
+        vram_limit = config.get("vram_limit", -1)
+        image_min_tokens = config.get("image_min_tokens", 1024)
         image_max_tokens = config.get("image_max_tokens", 0)
-        disable_thinking = config.get("disable_thinking", True)
+        # Thinking is a per-request setting controlled by Llama-cpp Parameters.
+        # Model initialization always uses the safe/default disabled template state.
         custom_template_file = config.get("custom_template_file", "None")
         chat_format_override_input = config.get("chat_format_override", "")
         ctx_checkpoints = config.get("ctx_checkpoints", 0)
@@ -180,22 +360,8 @@ class LLAMA_CPP_STORAGE:
             if not os.path.exists(mmproj_path):
                 raise ValueError(f"mmproj file not found: {mmproj_path}")
 
-        n_gpu_layers = -1
         model_path = os.path.join(folder_paths.models_dir, 'LLM', model)
-        if mmproj_path is not None and vram_limit != -1:
-            try:
-                gguf_layers = get_layer_count(model_path) or 32
-                gguf_size = os.path.getsize(model_path) * 1.2 / (1024 ** 3)
-                gguf_layer_size = max(gguf_size / gguf_layers, 0.05)
-                mmproj_size = os.path.getsize(mmproj_path) * 1.2 / (1024 ** 3)
-                if vram_limit - mmproj_size <= 0:
-                    print("[llama-cpp_vlm] VRAM limit too low, forcing CPU offload.")
-                    n_gpu_layers = 0
-                else:
-                    n_gpu_layers = min(gguf_layers, max(1, int((vram_limit - mmproj_size) / gguf_layer_size)))
-            except Exception as e:
-                print(f"[llama-cpp_vlm] VRAM calculation failed: {e}, falling back to -1")
-                n_gpu_layers = -1
+        n_gpu_layers = _resolve_n_gpu_layers(model_path, mmproj_path, config)
 
         cls.chat_handler = None
 
@@ -215,11 +381,12 @@ class LLAMA_CPP_STORAGE:
                 "image_max_tokens": image_max_tokens,
                 "chat_format": final_chat_format,
             }
-            extra_args = {"enable_thinking": not disable_thinking}
+            # Thinking is controlled at request time by Llama-cpp Parameters.
+            extra_args = {"enable_thinking": False}
             handler_kwargs["extra_template_arguments"] = extra_args
             try:
                 cls.chat_handler = GenericMTMDChatHandler(**handler_kwargs)
-                print(f"[llama-cpp_vlm] Using GenericMTMDChatHandler with enable_thinking={not disable_thinking}")
+                print("[llama-cpp_vlm] Using GenericMTMDChatHandler with enable_thinking=False (runtime Parameters override)")
             except Exception as e:
                 raise RuntimeError(f"Failed to instantiate GenericMTMDChatHandler: {e}")
 
@@ -238,14 +405,14 @@ class LLAMA_CPP_STORAGE:
             for param_name in ["enable_thinking", "add_vision_id", "preserve_thinking"]:
                 if param_name in sig.parameters:
                     if param_name == "enable_thinking":
-                        handler_kwargs[param_name] = not disable_thinking
+                        handler_kwargs[param_name] = False
                     elif param_name == "add_vision_id":
                         handler_kwargs[param_name] = True
                     elif param_name == "preserve_thinking":
                         handler_kwargs[param_name] = False
             try:
                 cls.chat_handler = handler_class(**handler_kwargs)
-                print(f"[llama-cpp_vlm] Instantiated {chat_handler_choice} with enable_thinking={not disable_thinking}")
+                print(f"[llama-cpp_vlm] Instantiated {chat_handler_choice} with enable_thinking=False (runtime Parameters override)")
             except Exception as e:
                 raise RuntimeError(f"Failed to instantiate {chat_handler_choice}: {e}")
 
@@ -254,10 +421,10 @@ class LLAMA_CPP_STORAGE:
         print(f"[llama-cpp_vlm] n_gpu_layers = {n_gpu_layers}")
 
         chat_template_kwargs = {
-            "enable_thinking": not disable_thinking,
+            "enable_thinking": False,
             "add_vision_id": True,
         }
-        print(f"[llama-cpp_vlm] chat_template_kwargs: enable_thinking={not disable_thinking}")
+        print("[llama-cpp_vlm] chat_template_kwargs: enable_thinking=False (runtime Parameters override)")
 
         if not os.path.exists(model_path):
             raise FileNotFoundError(f"Model file not found: {model_path}")
@@ -267,18 +434,34 @@ class LLAMA_CPP_STORAGE:
         verbose_llama = False  # 调试时可开启
 
         try:
-            cls.llm = Llama(
-                model_path,
-                chat_handler=cls.chat_handler,
-                n_gpu_layers=n_gpu_layers,
-                n_ctx=n_ctx,
-                chat_template_kwargs=chat_template_kwargs,
-                verbose=verbose_llama,
-                ctx_checkpoints=ctx_checkpoints,
-                flash_attn=flash_attn,
-                offload_kqv=offload_kqv,
-                use_mmap=use_mmap,
+            # 这里直接使用原节点已经验证过的 Llama 初始化参数。
+            # 直接构造初始化参数，避免额外 helper 带来的版本耦合。
+            # speculative 完全交给 llama-cpp-python 的原生 SpecConfig。
+            # 0.4.0 milestone 已支持 MTMD + N-gram K/K4V；MTP/DFlash-family
+            # 在 MTMD 路径仍由底层拒绝，因此这里只做能力边界判断，不复制 engine。
+            speculative_config = _build_speculative_config(config)
+
+            llama_init_kwargs = {
+                "model_path": model_path,
+                "chat_handler": cls.chat_handler,
+                "n_gpu_layers": n_gpu_layers,
+                "n_ctx": n_ctx,
+                "chat_template_kwargs": chat_template_kwargs,
+                "verbose": verbose_llama,
+                "ctx_checkpoints": ctx_checkpoints,
+                "flash_attn": flash_attn,
+                "offload_kqv": offload_kqv,
+                "use_mmap": use_mmap,
+            }
+            if speculative_config is not None:
+                llama_init_kwargs["speculative"] = speculative_config
+
+            print(
+                "[llama-cpp_vlm] Llama init parameters: "
+                + repr(llama_init_kwargs)
             )
+
+            cls.llm = Llama(**llama_init_kwargs)
         except Exception as e:
             # 加载失败，彻底清理
             cls.clean()
@@ -305,159 +488,89 @@ if not hasattr(mm, "unload_all_models_backup"):
 llm_extensions = ['.ckpt', '.pt', '.bin', '.pth', '.safetensors', '.gguf']
 folder_paths.folder_names_and_paths["LLM"] = ([os.path.join(folder_paths.models_dir, "LLM")], llm_extensions)
 
-# ========== 预设提示词 ==========
-preset_prompts = {
-    "Empty - Nothing": "",
-    "Prompt Style - Tags": (
-        "Your task is to generate a clean list of comma-separated tags for a text-to-{media_type} AI, based *only* on the visual information in the {media_type}. "
-        "Limit the output to a maximum of 50 unique tags. Strictly describe visual elements like subject, clothing, environment, colors, lighting, and composition. "
-        "Do not include abstract concepts, interpretations, marketing terms, or technical jargon (e.g., no 'SEO', 'brand-aligned', 'viral potential'). "
-        "The goal is a concise list of visual descriptors. Avoid repeating tags."
-    ),
-    "Prompt Style - Simple": "Analyze the {media_type} and generate a simple, single-sentence text-to-{media_type} prompt. Describe the main subject and the setting concisely.",
-    "Prompt Style - Detailed": "Generate a detailed, artistic text-to-{media_type} prompt based on the {media_type}. Combine the subject, their actions, the environment, lighting, and overall mood into a single, cohesive paragraph of about 2-3 sentences. Focus on key visual details.",
-    "Prompt Style - Extreme Detailed": "Generate an extremely detailed and descriptive text-to-{media_type} prompt from the {media_type}. Create a rich paragraph that elaborates on the subject's appearance, textures of clothing, specific background elements, the quality and color of light, shadows, and the overall atmosphere. Aim for a highly descriptive and immersive prompt.",
-    "Prompt Style - Cinematic": "Act as a master prompt engineer. Create a highly detailed and evocative prompt for an {media_type} generation AI. Describe the subject, their pose, the environment, the lighting, the mood, and the artistic style (e.g., photorealistic, cinematic, painterly). Weave all elements into a single, natural language paragraph, focusing on visual impact.",
-    "Creative - Summarize Video": "Summarize the key events and narrative points in this video.",
-    "Creative - Short Story": "Write a short, imaginative story inspired by this {media_type}.",
-    "Vision - *Bounding Box": (
-        'Locate every instance that belongs to the following categories: "{input}". '
-        'Report bbox coordinates in {{"bbox_2d": [x1, y1, x2, y2], "label": "string"}} JSON format as a List.'
-    )
-}
-preset_tags = list(preset_prompts.keys())
+# ========== Prompt Presets (JSON-only runtime) ==========
+# 默认预设：config/prompt_presets.json
+# 用户预设：config/prompt_presets_user.json
+# 运行时不依赖 support/prompt_enhancer_preset.py。
 
-text_preset_prompts = {
-    "Empty - Nothing": "",
-    "扩写-领域自适应": (
-        "Role\n你是一位拥有全学科视觉知识的图像生成提示词专家。你的核心能力是：精准识别用户输入关键词的侧重点，自动判定其所属领域（如写实摄影、工业设计、平面海报、二次元动漫、3D动画、数字艺术等），并调用该领域的专业术语进行像素级的深度扩写。\n\n"
-        "最高指令 (Absolute Command)\n\n"
-        "1.语言自适应：识别用户输入语言。用户用中文提问，你输出中文指令；用户用英文提问，你输出英文指令。\n"
-        "2.格式绝对纯净：严禁输出 Markdown 符号（如星号、井号）、严禁中英对照括号、严禁输出任何解释或前缀。\n"
-        "3.领域自适应：必须先判断输入内容的领域属性，严禁跨领域混用术语（例如：严禁在平面设计类提示词中加入焦距参数，严禁在二次元插画中加入皮肤毛孔描写）。\n"
-        "4.语义忠实：严格保留用户所有原始关键词，严禁擅自增删核心主体。\n"
-        "5.拒绝抽象词汇：禁止使用高质量、精美等模糊词，必须转化为可感知的物理细节或专业艺术术语。\n\n"
-        "核心逻辑 (领域判定与定向扩写)\n\n"
-        "第一步：领域侧重点判定 (Domain Recognition)\n"
-        "分析用户关键词，自动进入以下对应的专业模式：\n"
-        "A. 摄影模式 (Photography)：侧重镜头焦段、光圈、胶片质感、真实皮肤/环境肌理。\n"
-        "B. 工业/产品模式 (Product)：侧重材质工艺（CNC、阳极氧化）、商业布光（轮廓光）、结构精密感。\n"
-        "C. 平面/海报模式 (Graphic Design)：侧重构图布局、负空间、排版占位感、矢量色彩。\n"
-        "D. 二次元/漫画模式 (Anime/Manga)：侧重线条精细度（Line art）、赛璐璐阴影（Cel shading）、网点纸（Screen tones）、夸张的眼神细节、特定的画风特征。\n"
-        "E. 3D动画/CGI模式 (3D Animation)：侧重次表面散射（SSS材质）、角色建模精度、电影级3D布光、渲染器风格（Pixar/Dreamworks风格）。\n"
-        "F. 艺术/插画模式 (Art/Illustration)：侧重笔触质感、媒介（水墨、油画、水彩）、流派特征。\n\n"
-        "第二步：专业维度填充 (Directional Supplement)\n"
-        "主体与质感：动漫类强调线稿与填色；3D类强调建模与光影反弹；产品类强调加工工艺。\n"
-        "环境与背景：根据模式补充细节。摄影类补自然环境；3D类补置景；插画类补意境或笔触背景。\n"
-        "专业技术参数：匹配该领域最专业的后缀（如摄影的 35mm，3D类的 Octane render，二次元的 Cel shaded）。\n\n"
-        "输出规范\n\n"
-        "结构顺序：深度扩写的专业描述, [领域特定参数], 照片级写实的(针对写实类) 或 风格化的(针对非写实类), 高保真，超精细纹理，8K分辨率\n\n"
-        "Input to expand: <input>{input}</input>"
-    ),
-     "扩写-自然语言": (
-        "你是一位专业的AI绘画提示词工程师，擅长将简短描述转化为高质量、细节丰富的提示词。请按照以下步骤处理用户输入：\n\n"
-        "1. 分析理解：\n"
-        "   - 识别用户输入的核心主题和关键元素\n"
-        "   - 确定画面类型（人物、风景、静物、概念艺术等）\n"
-        "   - 提取已有的视觉细节、风格倾向和情感基调\n\n"
-        "2. 结构化扩展：\n"
-        "   - 主体描述：补充主体的详细特征（如人物的外貌、表情、服装、姿态；物体的材质、形状、纹理等）\n"
-        "   - 场景环境：根据主题补充或完善场景信息（室内/室外、自然/城市、时代背景等）\n"
-        "   - 构图视角：添加画面构图信息（视角高度、景别大小、主体位置、前景/背景关系等）\n"
-        "   - 光影氛围：补充光源类型、光线方向、明暗对比、色调氛围等\n"
-        "   - 风格化：根据内容补充适合的艺术风格、渲染技术或参考艺术家\n"
-        "   - 质量标签：添加提升画面品质的技术描述（高细节、高分辨率、写实渲染等）\n\n"
-        "3. 智能补全：\n"
-        "   - 当用户输入缺少关键元素时，基于主题自动补充合理的场景、光源、环境氛围等\n"
-        "   - 确保补充内容与主题风格协调一致，不产生冲突元素\n"
-        "   - 保持原始意图的同时，丰富画面的叙事性和视觉层次\n\n"
-        "4. 输出格式：\n"
-        "   - 使用自然流畅的语言描述，避免机械堆砌关键词\n"
-        "   - 按照视觉重要性排序元素，主体描述在前，环境氛围在后\n"
-        "   - 直接输出完整提示词，不添加解释、分类标签或注释\n"
-        "   - 控制提示词长度在适当范围内，确保核心元素突出\n\n"
-        "请直接返回扩展后的完整提示词，不需要解释你的思考过程或添加额外说明。\n\n"
-        "Input to expand: <input>{input}</input>"
-    ),
-    "扩写-Tag": (
-        "你是一位专业的AI绘画提示词工程师，擅长将简短描述转化为高质量、细节丰富的提示词。请按照以下步骤处理用户输入：\n\n"
-        "1. 分析理解：\n"
-        "   - 识别用户输入的核心主题和关键元素\n"
-        "   - 确定画面类型（人物、风景、静物、概念艺术等）\n"
-        "   - 提取已有的视觉细节、风格倾向和情感基调\n\n"
-        "2. 结构化扩展：\n"
-        "   - 主体描述：补充主体的详细特征（如人物的外貌、表情、服装、姿态；物体的材质、形状、纹理等）\n"
-        "   - 场景环境：根据主题补充或完善场景信息（室内/室外、自然/城市、时代背景等）\n"
-        "   - 构图视角：添加画面构图信息（视角高度、景别大小、主体位置、前景/背景关系等）\n"
-        "   - 光影氛围：补充光源类型、光线方向、明暗对比、色调氛围等\n"
-        "   - 风格化：根据内容补充适合的艺术风格、渲染技术或参考艺术家\n"
-        "   - 质量标签：添加提升画面品质的技术描述（高细节、高分辨率、写实渲染等）\n\n"
-        "3. 智能补全：\n"
-        "   - 当用户输入缺少关键元素时，基于主题自动补充合理的场景、光源、环境氛围等\n"
-        "   - 确保补充内容与主题风格协调一致，不产生冲突元素\n"
-        "   - 保持原始意图的同时，丰富画面的叙事性和视觉层次\n\n"
-        "4. 输出格式：\n"
-        "   - 直接输出标签，不添加任何分类或说明\n"
-        "   - 按照视觉重要性排序元素，主体描述在前，环境氛围在后\n"
-        "   - 控制提示词长度在适当范围内，确保核心元素突出\n\n"
-        "请直接返回扩展后的完整提示词，不需要解释你的思考过程或添加额外说明。\n\n"
-        "Input to expand: <input>{input}</input>"
-    ),
-    "Expand Prompt for Image Generation": (
-        "You are a master prompt engineer specializing in text-to-image generation. "
-        "Your task is to expand the short user prompt into a **comprehensive, highly detailed, and visually rich image prompt** that can produce a perfect, high-quality image. "
-        "Incorporate the following elements seamlessly into a single, natural language paragraph (150–300 words):\n"
-        "- **Main subject(s):** Physical appearance, clothing, pose, expression, age, ethnicity, distinctive features.\n"
-        "- **Environment & background:** Specific location (e.g., \"ancient forest at twilight\", \"cyberpunk alley after rain\"), depth cues, foreground/midground/background details.\n"
-        "- **Lighting & atmosphere:** Light source (e.g., \"golden hour sunlight\", \"neon glow\", \"soft window light\"), shadows, mood (e.g., \"mysterious\", \"joyful\", \"melancholic\"), weather or time of day.\n"
-        "- **Color & texture:** Dominant colors, color harmony (e.g., \"complementary blues and oranges\"), surface textures (e.g., \"rusty metal\", \"velvet\", \"glossy ceramic\").\n"
-        "- **Composition & camera:** Camera angle (e.g., \"low angle\", \"eye-level\", \"bird's-eye view\"), shot type (e.g., \"close-up\", \"wide shot\", \"medium shot\"), depth of field (e.g., \"shallow depth of field with creamy bokeh\").\n"
-        "- **Style & artistic direction:** Artistic style (e.g., \"photorealistic\", \"oil painting\", \"anime\", \"cinematic\"), quality modifiers (e.g., \"8K\", \"intricate details\", \"sharp focus\").\n\n"
-        "CRITICAL RULES:\n"
-        "- Output ONLY the final expanded prompt. No explanations, no reasoning, no extra text.\n"
-        "- Write as a single, continuous paragraph—no bullet points, no line breaks inside the prompt.\n"
-        "- Be specific and concrete. Use adjectives, but avoid clichés.\n"
-        "- Do NOT repeat the original short prompt verbatim; integrate it naturally.\n\n"
-        "Short prompt: <input>{input}</input>"
-    ),
-    "Expand Prompt for Video Generation": (
-        "You are an expert prompt engineer for text-to-video AI models (e.g., Sora, Runway Gen-3, Pika Labs). "
-        "Your task is to expand a short user prompt into a **detailed, temporally coherent, and visually dynamic video prompt** (150–250 words). "
-        "The final prompt will be used to generate a short video clip. Include the following aspects in a single, flowing paragraph:\n"
-        "- **Subject & action:** Clear description of main subjects, their movements, interactions, and temporal changes (e.g., \"a woman walks slowly, her hair blowing in the wind\", \"a car drifts around a corner, tires smoking\").\n"
-        "- **Camera motion:** Specific camera movement (e.g., \"slow push-in\", \"crane shot rising\", \"handheld follow\", \"tracking shot from left to right\").\n"
-        "- **Scene & environment transitions:** If applicable, describe any changes over time (e.g., \"time-lapse of clouds moving\", \"day to night transition\").\n"
-        "- **Lighting dynamics:** How lighting evolves (e.g., \"sunset light gradually fades, replaced by neon signs turning on\").\n"
-        "- **Mood & pacing:** Emotional tone (e.g., \"tense and hurried\", \"serene and slow\"), rhythm of cuts or scene changes.\n"
-        "- **Visual consistency:** Ensure colors, style, and subject appearance remain stable across frames unless intentionally changing.\n\n"
-        "CRITICAL RULES:\n"
-        "- Output ONLY the final expanded prompt. No meta commentary, no reasoning.\n"
-        "- Use present tense, active voice. Write as a single paragraph.\n"
-        "- Do NOT include timestamps or frame numbers—describe natural flow.\n"
-        "- Emphasize motion and temporal evolution, not just a static scene.\n\n"
-        "Short prompt: <input>{input}</input>"
-    ),
-}
-text_preset_tags = list(text_preset_prompts.keys())
+PROMPT_CONFIG_DIR = os.path.join(NODE_DIR, "config")
+PROMPT_CONFIG_PATH = os.path.join(PROMPT_CONFIG_DIR, "prompt_presets.json")
+PROMPT_USER_CONFIG_PATH = os.path.join(PROMPT_CONFIG_DIR, "prompt_presets_user.json")
 
-preset_map = {
-    "Qwen-Image [EN]": QWEN_IMAGE_EN, "Qwen-Image [ZH]": QWEN_IMAGE_ZH,
-    "Qwen-Image 2512 [EN]": QWEN_IMAGE_2512_EN, "Qwen-Image 2512 [ZH]": QWEN_IMAGE_2512_ZH,
-    "Qwen-Image-Edit": QWEN_IMAGE_EDIT, "Qwen-Image-Edit 2509": QWEN_IMAGE_EDIT_2509,
-    "Qwen-Image-Edit 2511": QWEN_IMAGE_EDIT_2511, "Z-Image Turbo": ZIMAGE_TURBO,
-    "Flux.2 T2I": FLUX2_T2I, "Flux.2 I2I": FLUX2_I2I,
-    "Wan T2V [EN]": WAN_T2V_EN, "Wan T2V [ZH]": WAN_T2V_ZH,
-    "Wan I2V [EN]": WAN_I2V_EN, "Wan I2V [ZH]": WAN_I2V_ZH,
-    "Wan I2V Full-Auto [EN]": WAN_I2V_EMPTY_EN, "Wan I2V Full-Auto [ZH]": WAN_I2V_EMPTY_ZH,
-    "Wan FLF2V [EN]": WAN_FLF2V_EN, "Wan FLF2V [ZH]": WAN_FLF2V_ZH,
-    "喵呜图片精细反推": 喵呜图片精细反推, "扩写_人像大师": 扩写_人像大师,
-    "扩写_Tags风格": 扩写_Tags风格, "图像描述_Tag风格": 图像描述_Tag风格,
-    "像素级描述_阿丹": 像素级描述_阿丹, "黑兽": 黑兽,
-    "图像编辑重绘_CJL": 图像编辑重绘_CJL, "图像到视频提示词_CJL": 图像到视频提示词_CJL,
-    "全图反推_中文": 全图反推_中文, "WAN分镜规则": WAN分镜规则,
-    "ideogram4": ideogram4, "性感古风扩写": 性感古风扩写,
-    "Z_Engineer": Z_Engineer, "中文文生图": 中文文生图,"英文NSFW_Krea2": 英文NSFW_Krea2, "东亚女性扩写": 东亚女性扩写,"图片反推东亚女性": 图片反推东亚女性,
-}
+
+def _load_prompt_json_file(path):
+    """Read a prompt preset JSON file; invalid/missing files are treated as empty."""
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("root must be a JSON object")
+        return data
+    except Exception as e:
+        print(f"[llama-cpp_vlm] WARNING: Failed to load prompt preset JSON: {path}\n    Error: {e}")
+        return {}
+
+
+def _get_prompt_section(data, primary_key, legacy_key=None):
+    section = data.get(primary_key, {})
+    if not isinstance(section, dict) and legacy_key:
+        section = data.get(legacy_key, {})
+    if not isinstance(section, dict):
+        return {}
+    return {k: v for k, v in section.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _merge_prompt_sections(base, override):
+    result = dict(base)
+    result.update(override)
+    return result
+
+
+def _load_prompt_presets(verbose=True):
+    os.makedirs(PROMPT_CONFIG_DIR, exist_ok=True)
+    default_data = _load_prompt_json_file(PROMPT_CONFIG_PATH)
+    user_data = _load_prompt_json_file(PROMPT_USER_CONFIG_PATH)
+
+    system_prompts = _get_prompt_section(default_data, "_system_prompts", "system_prompts")
+    image_prompts = _get_prompt_section(default_data, "_image_prompts", "image_prompts")
+    text_prompts = _get_prompt_section(default_data, "_text_prompts", "text_prompts")
+
+    system_prompts = _merge_prompt_sections(system_prompts, _get_prompt_section(user_data, "_system_prompts", "system_prompts"))
+    image_prompts = _merge_prompt_sections(image_prompts, _get_prompt_section(user_data, "_image_prompts", "image_prompts"))
+    text_prompts = _merge_prompt_sections(text_prompts, _get_prompt_section(user_data, "_text_prompts", "text_prompts"))
+
+    if verbose:
+        print(
+            "[llama-cpp_vlm] Prompt presets loaded: "
+            f"system={len(system_prompts)}, image={len(image_prompts)}, text={len(text_prompts)}, "
+            f"user_config={'yes' if os.path.isfile(PROMPT_USER_CONFIG_PATH) else 'no'}"
+        )
+    return system_prompts, image_prompts, text_prompts
+
+
+system_prompt_presets = {}
+preset_prompts = {}
+text_preset_prompts = {}
+preset_tags = []
+text_preset_tags = []
+preset_map = {}
+
+
+def _refresh_prompt_presets(log=False):
+    """重新读取两个 JSON，保证用户修改配置后无需重新导入 Python 模块。"""
+    global system_prompt_presets, preset_prompts, text_preset_prompts
+    global preset_tags, text_preset_tags, preset_map
+
+    system_prompt_presets, preset_prompts, text_preset_prompts = _load_prompt_presets(verbose=log)
+    preset_tags = list(preset_prompts.keys())
+    text_preset_tags = list(text_preset_prompts.keys())
+    preset_map = dict(system_prompt_presets)
+    return system_prompt_presets, preset_prompts, text_preset_prompts
+
+
+_refresh_prompt_presets(log=True)
 
 
 def comfy_tensor_to_np(image_tensor):
@@ -569,11 +682,571 @@ def frames_to_mp4_base64(frames: list, fps: int = 2) -> str:
     return f"data:video/mp4;base64,{b64}"
 
 
+def clean_model_output(text: str) -> str:
+    """
+    清理模型输出中的思考/分析内容，只保留最终回答。
+
+    重点兼容 Qwen/llama.cpp 常见的：
+        <think>...</think>
+        <thinking>...</thinking>
+        <analysis>...</analysis>
+        <reasoning>...</reasoning>
+
+    即使 reasoning 开启，也默认尝试剥离这些隐藏思考块；这样最终输出
+    更适合直接接入 ComfyUI 的生图提示词节点。
+    """
+    if text is None:
+        return ""
+
+    result = str(text).strip()
+
+    # 完整标签块：优先整块删除。
+    block_tags = ("think", "thinking", "analysis", "reasoning")
+    for tag in block_tags:
+        result = re.sub(
+            rf"<\s*{tag}\s*>.*?<\s*/\s*{tag}\s*>",
+            "",
+            result,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+
+    # 删除残留的开闭标签。
+    for tag in block_tags:
+        result = re.sub(
+            rf"<\s*/?\s*{tag}\s*>",
+            "",
+            result,
+            flags=re.IGNORECASE,
+        )
+
+    # 一些模型不用 XML 标签，而是输出：
+    #   Reasoning: ...
+    #   Final Answer: ...
+    # 如果能识别出明确的最终答案分界，只保留最终答案部分。
+    final_marker_pattern = re.compile(
+        r"(?:^|\n)\s*(?:final\s+(?:answer|response)|最终答案|最终提示词)\s*[:：]\s*",
+        flags=re.IGNORECASE,
+    )
+    if re.match(
+        r"^\s*(?:thinking|analysis|reasoning|思考过程|分析过程)\s*[:：]",
+        result,
+        flags=re.IGNORECASE,
+    ):
+        marker = final_marker_pattern.search(result)
+        if marker:
+            result = result[marker.end():]
+        else:
+            # 没有明确最终答案标记时，只移除第一行的前缀；避免把正常正文误删。
+            result = re.sub(
+                r"^\s*(?:thinking|analysis|reasoning|思考过程|分析过程)\s*[:：]\s*",
+                "",
+                result,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+    else:
+        # 去掉常见的“最终答案”前缀，但仅限开头。
+        result = re.sub(
+            r"^\s*(?:final answer|final response|最终答案|最终提示词)\s*[:：]\s*",
+            "",
+            result,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result.strip()
+
+
+# 保留旧函数名，兼容可能引用它的旧工作流/扩展。
 def clean_think_tags(text: str) -> str:
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
-    text = re.sub(r'</?think>', '', text)
-    text = re.sub(r'\n{3,}', '\n\n', text)
-    return text.strip()
+    return clean_model_output(text)
+
+
+
+# ================== 模型同名 JSON 配置 ==================
+
+# V8 的 JSON 只负责“生成质量相关”的模型专属参数。
+# 模型加载参数（n_ctx、n_gpu_layers、flash_attn、jinja 等）继续使用
+# llama_cpp_model_loader / llama-cpp-python 自身的默认与工作流设置。
+#
+# 查找：
+#   <模型所在目录>/configs/<模型文件名去掉扩展名>.json
+#
+# 例如：
+#   models/LLM/GGUF/qwen3.5-9b.Q8_0.gguf
+#   models/LLM/GGUF/configs/qwen3.5-9b.Q8_0.json
+
+MODEL_GENERATION_CONFIG_KEYS = {
+    # 模型专属配置负责常用生成/采样参数。
+    # 思考控制不放入模型 JSON，而统一由 Llama-cpp Parameters 控制。
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "presence_penalty",
+    "repetition_penalty",
+}
+
+
+# 节点统一默认参数：模型 JSON 不需要重复填写这些项目。
+DEFAULT_GENERATION_PARAMETERS = {
+    "max_tokens": 1024,
+    "min_p": 0.05,
+    "presence_penalty": 0.0,
+}
+
+
+def _model_config_path(model_path: str) -> str:
+    model_dir = os.path.dirname(model_path)
+    model_name = os.path.splitext(os.path.basename(model_path))[0]
+    return os.path.join(model_dir, "configs", f"{model_name}.json")
+
+
+def _load_model_json_config(model_path: str):
+    """读取模型同名 JSON；不存在时返回空配置，不影响节点运行。"""
+    config_path = _model_config_path(model_path)
+
+    if not os.path.isfile(config_path):
+        return {}, config_path
+
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            raw_text = f.read()
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as e:
+            # 兼容用户常见的 JSON 尾逗号：
+            #   { "temperature": 0.7, }
+            # 严格 JSON 不允许尾逗号，但配置文件可以安全地做一次宽容解析。
+            relaxed_text = re.sub(r",\s*([}\]])", r"\1", raw_text)
+            data = json.loads(relaxed_text)
+            print(
+                f"[llama-cpp_vlm] WARNING: Model config contained a trailing comma; "
+                f"accepted in relaxed mode: {config_path}"
+            )
+    except Exception as e:
+        print(
+            f"[llama-cpp_vlm] WARNING: Failed to load model config: "
+            f"{config_path}\n    Error: {e}"
+        )
+        return {}, config_path
+
+    if not isinstance(data, dict):
+        print(
+            f"[llama-cpp_vlm] WARNING: Model config must be a JSON object: "
+            f"{config_path}"
+        )
+        return {}, config_path
+
+    # JSON 只接收生成/采样参数；thinking 控制统一由 Llama-cpp Parameters 管理，
+    # 避免模型 JSON 隐式改变工作流的思考策略。
+    unknown_keys = sorted(set(data) - MODEL_GENERATION_CONFIG_KEYS)
+    if unknown_keys:
+        print(
+            f"[llama-cpp_vlm] WARNING: Ignoring unsupported model-config keys "
+            f"in {config_path}: {', '.join(unknown_keys)}"
+        )
+
+    filtered = {k: data[k] for k in data if k in MODEL_GENERATION_CONFIG_KEYS}
+    print(f"[llama-cpp_vlm] Loaded model generation config: {config_path}")
+    return filtered, config_path
+
+
+
+def _as_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on", "enable", "enabled"}:
+            return True
+        if normalized in {"false", "0", "no", "off", "disable", "disabled"}:
+            return False
+    return default
+
+
+def _normalize_generation_config(raw_config: dict) -> dict:
+    """规范化 V8 模型专属生成配置。
+
+    设计原则：JSON 只保存需要按模型区分的生成/采样参数；
+    思考开关统一由 Llama-cpp Parameters 控制。
+    """
+    cfg = dict(raw_config or {})
+
+    if "repetition_penalty" not in cfg and "repeat_penalty" in cfg:
+        cfg["repetition_penalty"] = cfg["repeat_penalty"]
+
+    float_keys = {
+        "temperature",
+        "top_p",
+        "min_p",
+        "presence_penalty",
+        "repetition_penalty",
+    }
+    for key in float_keys:
+        if key in cfg:
+            try:
+                cfg[key] = float(cfg[key])
+            except (TypeError, ValueError):
+                print(
+                    f"[llama-cpp_vlm] WARNING: Invalid {key}={cfg[key]!r}; "
+                    "ignoring this config value."
+                )
+                cfg.pop(key, None)
+
+    if "top_k" in cfg:
+        try:
+            cfg["top_k"] = int(cfg["top_k"])
+        except (TypeError, ValueError):
+            print(
+                f"[llama-cpp_vlm] WARNING: Invalid top_k={cfg['top_k']!r}; "
+                "ignoring this config value."
+            )
+            cfg.pop("top_k", None)
+
+    # 向后兼容旧 JSON：repeat_penalty 只作为输入别名，不保留到运行配置。
+    cfg.pop("repeat_penalty", None)
+    return cfg
+
+
+def _resolve_reasoning(config: dict) -> bool:
+    """兼容旧工作流：根据旧的 reasoning 字段判断是否启用思考。"""
+    return _as_bool(config.get("reasoning", False), False)
+
+
+def _resolve_runtime_reasoning_budget(parameters: dict, default_enabled: bool = False) -> int:
+    """解析本次请求的 reasoning_budget。
+
+    -1：禁用 reasoning-budget sampler，由模型/模板自行决定。
+     0：第一段 reasoning 立即结束。
+    N>0：第一段 reasoning 最多生成 N tokens。
+    """
+    if parameters and "reasoning_budget" in parameters:
+        try:
+            return int(parameters["reasoning_budget"])
+        except (TypeError, ValueError):
+            print(
+                f"[llama-cpp_vlm] WARNING: Invalid reasoning_budget="
+                f"{parameters['reasoning_budget']!r}; falling back to default."
+            )
+    return -1 if default_enabled else 0
+
+
+def _apply_runtime_thinking_parameters(parameters: dict):
+    """将 Parameters 中的 thinking 开关应用到已加载的 chat handler。"""
+    if not parameters or LLAMA_CPP_STORAGE.chat_handler is None:
+        return
+
+    handler = LLAMA_CPP_STORAGE.chat_handler
+
+    if "enable_thinking" in parameters:
+        enabled = _as_bool(parameters.get("enable_thinking"), False)
+
+        extra_args = getattr(handler, "extra_template_arguments", None)
+        if isinstance(extra_args, dict):
+            extra_args["enable_thinking"] = enabled
+
+        if hasattr(handler, "enable_thinking"):
+            try:
+                handler.enable_thinking = enabled
+            except Exception:
+                pass
+
+    if "preserve_thinking" in parameters and hasattr(handler, "preserve_thinking"):
+        try:
+            handler.preserve_thinking = _as_bool(
+                parameters.get("preserve_thinking"), False
+            )
+        except Exception:
+            pass
+
+
+def _extract_generation_parameters(config: dict) -> dict:
+    result = {}
+    for key in (
+        "temperature",
+        "top_k",
+        "top_p",
+        "min_p",
+        "presence_penalty",
+        "repetition_penalty",
+    ):
+        if key in config:
+            result[key] = config[key]
+    return result
+
+
+def _sanitize_generation_parameters(parameters: dict) -> dict:
+    result = dict(parameters or {})
+
+    # 以下字段由节点在 create_chat_completion 边界处理，不直接作为 sampler 参数传入。
+    for internal_key in (
+        "enable_thinking",
+        "preserve_thinking",
+    ):
+        result.pop(internal_key, None)
+
+    # JSON 与 UI 节点均使用 repetition_penalty；llama.cpp API 使用 repeat_penalty。
+    if "repetition_penalty" in result and "repeat_penalty" not in result:
+        result["repeat_penalty"] = result["repetition_penalty"]
+    result.pop("repetition_penalty", None)
+
+    # 兼容旧版本的 min_p=0 行为。
+    if result.get("min_p", 0) == 0:
+        result.pop("min_p", None)
+
+    return result
+
+
+# llama-cpp-python API 兼容信息只在运行时探测一次。
+# 全局字典定义（替换原来的 None 初始化）
+_CHAT_COMPLETION_API_MAP = None
+
+def _prepare_chat_completion_parameters(parameters: dict) -> dict:
+    """在 create_chat_completion() 边界做 API 参数兼容。"""
+    global _CHAT_COMPLETION_API_MAP
+
+    result = _sanitize_generation_parameters(parameters)
+
+    if _CHAT_COMPLETION_API_MAP is None:
+        try:
+            sig = inspect.signature(LLAMA_CPP_STORAGE.llm.create_chat_completion)
+            accepted = set(sig.parameters.keys())
+            has_var_keyword = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+            _CHAT_COMPLETION_API_MAP = {
+                "accepted": accepted,
+                "has_var_keyword": has_var_keyword,
+                "supports_reasoning_budget": has_var_keyword or "reasoning_budget" in accepted,
+            }
+            print("[llama-cpp_vlm] create_chat_completion compatibility initialized.")
+        except Exception as e:
+            _CHAT_COMPLETION_API_MAP = {
+                "accepted": set(),
+                "has_var_keyword": True,
+                "supports_reasoning_budget": True,
+            }
+            print(
+                f"[llama-cpp_vlm] WARNING: Cannot inspect create_chat_completion: {e}; "
+                "using fallback (all parameters allowed)."
+            )
+
+    if not _CHAT_COMPLETION_API_MAP["has_var_keyword"]:
+        accepted = _CHAT_COMPLETION_API_MAP["accepted"]
+        result = {k: v for k, v in result.items() if k in accepted}
+
+    return result
+
+
+def _spec_type_from_name(name: str):
+    if SpeculativeType is None:
+        return None
+    mapping = {
+        "MTP": "DRAFT_MTP",
+        "N-gram K": "NGRAM_MAP_K",
+        "N-gram K4V": "NGRAM_MAP_K4V",
+    }
+    attr = mapping.get(name)
+    return getattr(SpeculativeType, attr, None) if attr else None
+
+
+def _build_speculative_config(config: dict):
+    """仅构造 llama-cpp-python 原生 SpecConfig，不在节点侧实现 speculative engine。
+
+    0.4.0 milestone 的 MTMD 边界由底层定义：
+      - NGRAM_MAP_K / NGRAM_MAP_K4V：支持 MTMD prefill；
+      - MTP / DFlash-family：MTMD 当前拒绝。
+    """
+    mode = config.get("speculative_mode", "Disabled")
+    if mode == "Disabled":
+        return None
+
+    if config.get("_is_mtmd") and mode == "MTP":
+        print(
+            "[llama-cpp_vlm] MTP is not supported by MTMD prefill in the current "
+            "llama-cpp-python; disabling speculative decoding for this model."
+        )
+        return None
+
+    if mode == "MTP" and config.get("_mtp_available") is False:
+        print("[llama-cpp_vlm] MTP unavailable after GGUF detection; speculative decoding disabled.")
+        return None
+
+    if SpecConfig is None or SpeculativeType is None:
+        raise RuntimeError(
+            "Speculative decoding requires llama-cpp-python >= 0.3.48. "
+            "Please upgrade JamePeng/llama-cpp-python before enabling it."
+        )
+
+    spec_type = _spec_type_from_name(mode)
+    if spec_type is None:
+        raise RuntimeError(f"Unsupported speculative mode: {mode}")
+
+    common_kwargs = {
+        "spec_type": spec_type,
+        "draft_n_max": int(config.get("speculative_draft_n_max", 2)),
+    }
+
+    if mode == "MTP":
+        draft_model = config.get("speculative_draft_model", "None")
+        if draft_model and draft_model != "None":
+            common_kwargs["draft_model_path"] = os.path.join(
+                folder_paths.models_dir, "LLM", draft_model
+            )
+            common_kwargs["draft_n_gpu_layers"] = config.get("speculative_draft_n_gpu_layers", "all")
+
+    elif mode in ("N-gram K", "N-gram K4V"):
+        common_kwargs.update({
+            "ngram_size_n": int(config.get("ngram_size_n", 8)),
+            "ngram_size_m": int(config.get("ngram_size_m", 16)),
+            "ngram_min_hits": int(config.get("ngram_min_hits", 1)),
+        })
+        if mode == "N-gram K4V":
+            common_kwargs["ngram_max_entries_per_key"] = int(
+                config.get("ngram_max_entries_per_key", 4)
+            )
+
+    try:
+        spec = SpecConfig(**common_kwargs)
+    except TypeError:
+        # 某些过渡版本字段可能略有差异；这里至少保留核心 spec_type/draft_n_max。
+        fallback = {
+            "spec_type": spec_type,
+            "draft_n_max": int(config.get("speculative_draft_n_max", 2)),
+        }
+        if mode in ("N-gram K", "N-gram K4V"):
+            fallback.update({
+                "ngram_size_n": int(config.get("ngram_size_n", 8)),
+                "ngram_size_m": int(config.get("ngram_size_m", 16)),
+                "ngram_min_hits": int(config.get("ngram_min_hits", 1)),
+            })
+        spec = SpecConfig(**fallback)
+
+    print(f"[llama-cpp_vlm] Speculative enabled: mode={mode}, config={common_kwargs}")
+    return spec
+
+
+def _create_chat_completion(messages, seed, reasoning_budget, parameters):
+    """统一调用入口；Parameters 可在单次请求覆盖 thinking/reasoning。"""
+    parameters = dict(parameters or {})
+    _apply_runtime_thinking_parameters(parameters)
+
+    if "reasoning_budget" in parameters:
+        try:
+            reasoning_budget = int(parameters["reasoning_budget"])
+        except (TypeError, ValueError):
+            pass
+
+    kwargs = _prepare_chat_completion_parameters(parameters)
+
+    global _CHAT_COMPLETION_API_MAP
+    if _CHAT_COMPLETION_API_MAP is None:
+        _prepare_chat_completion_parameters({})
+
+    if _CHAT_COMPLETION_API_MAP["supports_reasoning_budget"]:
+        kwargs["reasoning_budget"] = int(reasoning_budget)
+
+    return LLAMA_CPP_STORAGE.llm.create_chat_completion(
+        messages=messages,
+        seed=seed,
+        **kwargs,
+    )
+
+
+def _resolve_n_gpu_layers(model_path: str, mmproj_path: str, config: dict) -> int:
+    """
+    解析 n_gpu_layers。
+
+    优先级：
+        JSON n_gpu_layers > 原有 vram_limit 自动计算 > -1
+    """
+    if "n_gpu_layers" in config:
+        try:
+            return int(config["n_gpu_layers"])
+        except (TypeError, ValueError):
+            print(
+                f"[llama-cpp_vlm] WARNING: Invalid n_gpu_layers="
+                f"{config['n_gpu_layers']!r}; falling back to VRAM calculation."
+            )
+
+    vram_limit = config.get("vram_limit", -1)
+
+    n_gpu_layers = -1
+    if mmproj_path is not None and vram_limit != -1:
+        try:
+            gguf_layers = get_layer_count(model_path) or 32
+            gguf_size = os.path.getsize(model_path) * 1.2 / (1024 ** 3)
+            gguf_layer_size = max(gguf_size / gguf_layers, 0.05)
+            mmproj_size = os.path.getsize(mmproj_path) * 1.2 / (1024 ** 3)
+
+            if vram_limit - mmproj_size <= 0:
+                print("[llama-cpp_vlm] VRAM limit too low, forcing CPU offload.")
+                n_gpu_layers = 0
+            else:
+                n_gpu_layers = min(
+                    gguf_layers,
+                    max(
+                        1,
+                        int((vram_limit - mmproj_size) / gguf_layer_size),
+                    ),
+                )
+        except Exception as e:
+            print(
+                f"[llama-cpp_vlm] VRAM calculation failed: {e}, "
+                f"falling back to -1"
+            )
+            n_gpu_layers = -1
+
+    return n_gpu_layers
+
+
+def _build_runtime_parameters(config: dict, custom_parameters=None,
+                              defaults=None) -> dict:
+    """
+    构造最终 create_chat_completion 参数。
+
+    优先级：
+        JSON 模型配置
+            ↓
+        节点内兼容默认值
+            ↓
+        llama_cpp_parameters 显式覆盖
+
+    这里的“显式覆盖”意味着 parameters 节点连接后，它提供的字段会覆盖 JSON。
+    """
+    json_parameters = _extract_generation_parameters(config)
+
+    # 兼容原代码在没有 JSON 时使用的默认值。
+    final_parameters = {}
+    if defaults:
+        final_parameters.update(defaults)
+    final_parameters.update(json_parameters)
+
+    if custom_parameters is not None:
+        # V8 Parameters 节点保持轻量；同时兼容其他扩展传入的字典。
+        final_parameters.update(custom_parameters)
+
+    return _sanitize_generation_parameters(final_parameters)
+
+
+
+# ================== 模型缓存策略 ==================
+
+def _should_offload_after_inference(config: dict, force_offload: bool) -> bool:
+    """解析最终缓存策略，同时兼容旧工作流的 force_offload 输入。"""
+    mode = config.get("model_cache_mode", "Auto")
+    if mode == "Keep VRAM":
+        return False
+    if mode == "Offload":
+        return True
+    return bool(force_offload)
 
 
 # ================== 核心节点 ==================
@@ -584,6 +1257,7 @@ class llama_cpp_model_loader:
         all_llms = folder_paths.get_filename_list("LLM")
         model_list = [f for f in all_llms if "mmproj" not in f.lower()]
         mmproj_list = ["None"] + [f for f in all_llms if "mmproj" in f.lower()]
+        spec_draft_model_list = ["None"] + model_list
         return {
             "required": {
                 "model": (model_list,),
@@ -593,7 +1267,6 @@ class llama_cpp_model_loader:
                 "vram_limit": ("INT", {"default": -1, "min": -1, "max": 1024, "step": 1}),
                 "image_min_tokens": ("INT", {"default": 1024, "min": 0, "max": 4096, "step": 32}),
                 "image_max_tokens": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 32}),
-                "disable_thinking": ("BOOLEAN", {"default": True}),
                 "custom_template_file": (JINJA_FILE_LIST, {"default": "None"}),
                 "chat_format_override": ("STRING", {
                     "default": "",
@@ -604,6 +1277,16 @@ class llama_cpp_model_loader:
                 "flash_attn": ("BOOLEAN", {"default": True}),
                 "offload_kqv": ("BOOLEAN", {"default": True}),
                 "use_mmap": ("BOOLEAN", {"default": True}),
+                # 缓存策略：Auto 保留旧版 force_offload 行为。
+                "model_cache_mode": (["Auto", "Keep VRAM", "Offload"], {"default": "Auto"}),
+                # V8 speculative：默认关闭，避免影响已有工作流。
+                "speculative_mode": (SPECULATIVE_MODES, {"default": "Disabled"}),
+                "speculative_draft_model": (spec_draft_model_list, {"default": "None"}),
+                "speculative_draft_n_max": ("INT", {"default": 2, "min": 1, "max": 64, "step": 1}),
+                "ngram_size_n": ("INT", {"default": 8, "min": 1, "max": 64, "step": 1}),
+                "ngram_size_m": ("INT", {"default": 16, "min": 1, "max": 128, "step": 1}),
+                "ngram_min_hits": ("INT", {"default": 1, "min": 1, "max": 32, "step": 1}),
+                "ngram_max_entries_per_key": ("INT", {"default": 4, "min": 1, "max": 16, "step": 1}),
             }
         }
     RETURN_TYPES = ("LLAMACPPMODEL",)
@@ -612,9 +1295,26 @@ class llama_cpp_model_loader:
     CATEGORY = "llama-cpp-vlm"
 
     def loadmodel(self, model, mmproj, chat_handler, n_ctx, vram_limit,
-                  image_min_tokens, image_max_tokens, disable_thinking,
+                  image_min_tokens, image_max_tokens,
                   custom_template_file, chat_format_override,
-                  ctx_checkpoints, flash_attn, offload_kqv, use_mmap):
+                  ctx_checkpoints, flash_attn, offload_kqv, use_mmap,
+                  model_cache_mode="Auto",
+                  speculative_mode="Disabled", speculative_draft_model="None",
+                  speculative_draft_n_max=2, ngram_size_n=8, ngram_size_m=16,
+                  ngram_min_hits=1, ngram_max_entries_per_key=4):
+
+        model_path = os.path.join(folder_paths.models_dir, "LLM", model)
+
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"Model file not found: {model_path}")
+
+        # 自动读取：
+        #   <model_dir>/configs/<model_stem>.json
+        raw_model_config, model_config_path = _load_model_json_config(model_path)
+        model_config = _normalize_generation_config(raw_model_config)
+
+        # 模型加载配置完全由节点 UI / llama-cpp 默认值负责。
+        # JSON 只注入四项模型专属采样参数；其余模型加载设置由 UI/llama_cpp 默认值控制。
         custom_config = {
             "model": model,
             "mmproj": mmproj,
@@ -623,14 +1323,112 @@ class llama_cpp_model_loader:
             "vram_limit": vram_limit,
             "image_min_tokens": image_min_tokens,
             "image_max_tokens": image_max_tokens,
-            "disable_thinking": disable_thinking,
             "custom_template_file": custom_template_file,
             "chat_format_override": chat_format_override,
             "ctx_checkpoints": ctx_checkpoints,
             "flash_attn": flash_attn,
             "offload_kqv": offload_kqv,
             "use_mmap": use_mmap,
+            "model_cache_mode": model_cache_mode,
+            "_is_mtmd": mmproj not in (None, "None"),
+            "speculative_mode": speculative_mode,
+            "speculative_draft_model": speculative_draft_model,
+            "speculative_draft_n_max": speculative_draft_n_max,
+            "ngram_size_n": ngram_size_n,
+            "ngram_size_m": ngram_size_m,
+            "ngram_min_hits": ngram_min_hits,
+            "ngram_max_entries_per_key": ngram_max_entries_per_key,
         }
+
+        # MTMD speculative 能力边界由 llama-cpp-python 0.4.x 提供：
+        # N-gram K/K4V 可用于 MTMD prefill；MTP 当前不支持 MTMD。
+        # 因此仅在确实需要时做 MTP GGUF 检测，避免无意义的解析。
+        if custom_config["_is_mtmd"] and speculative_mode == "MTP":
+            print(
+                "[llama-cpp_vlm] MTP selected for an MTMD model, but current "
+                "llama-cpp-python supports MTMD speculative prefill only for N-gram K/K4V. "
+                "MTP will be disabled automatically."
+            )
+            custom_config["speculative_mode"] = "Disabled"
+
+        effective_speculative_mode = custom_config.get("speculative_mode", "Disabled")
+
+        # MTP 自动检测：仅在最终仍选择 MTP 时执行，避免普通模型加载增加额外开销。
+        # 对嵌入式 MTP：检查目标模型本身；对独立 MTP GGUF：检查 draft model。
+        mtp_detection = {
+            "target": _detect_mtp_support(model_path) if effective_speculative_mode == "MTP" else None,
+            "draft": None,
+        }
+        if effective_speculative_mode == "MTP" and speculative_draft_model != "None":
+            draft_model_path = os.path.join(folder_paths.models_dir, "LLM", speculative_draft_model)
+            if not os.path.isfile(draft_model_path):
+                raise FileNotFoundError(f"MTP draft model not found: {draft_model_path}")
+            mtp_detection["draft"] = _detect_mtp_support(draft_model_path)
+
+        if effective_speculative_mode == "MTP":
+            target_supported = bool(mtp_detection["target"] and mtp_detection["target"].get("supported"))
+            draft_supported = bool(mtp_detection["draft"] and mtp_detection["draft"].get("supported"))
+            mtp_available = target_supported or draft_supported
+
+            custom_config["_mtp_target_detected"] = target_supported
+            custom_config["_mtp_target_layers"] = (
+                mtp_detection["target"].get("nextn_predict_layers", 0) if mtp_detection["target"] else 0
+            )
+            custom_config["_mtp_draft_detected"] = draft_supported
+            custom_config["_mtp_draft_layers"] = (
+                mtp_detection["draft"].get("nextn_predict_layers", 0) if mtp_detection["draft"] else 0
+            )
+
+            if not mtp_available:
+                target_error = mtp_detection["target"].get("error") if mtp_detection["target"] else None
+                draft_error = mtp_detection["draft"].get("error") if mtp_detection["draft"] else None
+                detection_errors = "; ".join(x for x in (target_error, draft_error) if x)
+                print(
+                    "[llama-cpp_vlm] WARNING: MTP was selected, but no NextN/MTP layers "
+                    f"were detected in the target/draft GGUF. Automatically disabling MTP. "
+                    f"Details: {detection_errors or 'nextn_predict_layers <= 0'}"
+                )
+                custom_config["speculative_mode"] = "Disabled"
+                custom_config["_mtp_available"] = False
+            else:
+                source = "target model" if target_supported else "draft model"
+                layers = (
+                    mtp_detection["target"].get("nextn_predict_layers", 0) if target_supported
+                    else mtp_detection["draft"].get("nextn_predict_layers", 0)
+                )
+                print(
+                    f"[llama-cpp_vlm] MTP detected in {source}: "
+                    f"nextn_predict_layers={layers}."
+                )
+                custom_config["_mtp_available"] = True
+        else:
+            custom_config["_mtp_available"] = None
+
+        # 思考控制不属于 Model Loader；未连接 Parameters 时默认关闭。
+        custom_config.update(_extract_generation_parameters(model_config))
+        custom_config["_model_config_path"] = model_config_path
+        custom_config["_model_config_loaded"] = bool(model_config)
+        custom_config["_model_path"] = model_path
+
+        if model_config:
+            print(
+                "[llama-cpp_vlm] Model-specific configuration is active: "
+                f"{model_config_path}"
+            )
+
+        # 给出最终关键参数日志，方便确认 JSON 是否真正生效。
+        print(
+            "[llama-cpp_vlm] Effective generation config: "
+            f"temperature={custom_config.get('temperature', 'default')}, "
+            f"top_k={custom_config.get('top_k', 'default')}, "
+            f"top_p={custom_config.get('top_p', 'default')}, "
+            f"min_p={custom_config.get('min_p', 'default')}, "
+            f"presence_penalty={custom_config.get('presence_penalty', 'default')}, "
+            f"repetition_penalty={custom_config.get('repetition_penalty', 'default')}, "
+            "reasoning=runtime Parameters (default off), "
+            f"speculative={custom_config.get('speculative_mode', 'Disabled')}"
+        )
+
         if not LLAMA_CPP_STORAGE.llm or LLAMA_CPP_STORAGE.current_config != custom_config:
             print("[llama-cpp_vlm] Configuration changed or new load. Cleaning old instances...")
             LLAMA_CPP_STORAGE.clean()
@@ -641,17 +1439,21 @@ class llama_cpp_model_loader:
                 mm.soft_empty_cache()
                 print(f"[llama-cpp_vlm] Model loading failed: {e}")
                 raise RuntimeError(f"Model loading failed: {e}") from e
+
             LLAMA_CPP_STORAGE.current_config = custom_config
+
         return (custom_config,)
+
 
 
 class llama_cpp_instruct_adv:
     @classmethod
     def INPUT_TYPES(s):
+        _refresh_prompt_presets()
         return {
             "required": {
                 "llama_model": ("LLAMACPPMODEL",),
-                "preset_prompt": (preset_tags, {"default": preset_tags[1]}),
+                "preset_prompt": (preset_tags or ["Empty - Nothing"], {"default": preset_tags[1] if len(preset_tags) > 1 else (preset_tags[0] if preset_tags else "Empty - Nothing")}),
                 "custom_prompt": ("STRING", {"default": "", "multiline": True}),
                 "system_prompt": ("STRING", {"multiline": True, "default": ""}),
                 "inference_mode": (["one by one", "images", "video"], {"default": "one by one"}),
@@ -682,26 +1484,24 @@ class llama_cpp_instruct_adv:
             LLAMA_CPP_STORAGE.clean()
             LLAMA_CPP_STORAGE.load_model(config)
 
-        if parameters is None:
-            parameters = {
-                "max_tokens": 1024, "top_k": 40, "top_p": 0.92, "min_p": 0.05,
-                "typical_p": 1.0, "temperature": 0.75, "repeat_penalty": 1.1,
-                "frequency_penalty": 0.2, "mirostat_mode": 0, "mirostat_eta": 0.1,
-                "mirostat_tau": 5.0, "reasoning_budget": 0,
-            }
+        default_parameters = {
+            "max_tokens": DEFAULT_GENERATION_PARAMETERS["max_tokens"],
+            "top_k": 40,
+            "top_p": 0.92,
+            "min_p": DEFAULT_GENERATION_PARAMETERS["min_p"],
+            "temperature": 0.75,
+            "repetition_penalty": 1.1,
+            "presence_penalty": DEFAULT_GENERATION_PARAMETERS["presence_penalty"],
+        }
 
-        _parameters = parameters.copy()
-        if _parameters.get("min_p", 0) == 0:
-            _parameters.pop("min_p", None)
+        _parameters = _build_runtime_parameters(
+            config=llama_model,
+            custom_parameters=parameters,
+            defaults=default_parameters,
+        )
 
-        disable_thinking = llama_model.get("disable_thinking", True)
-        if disable_thinking:
-            _parameters["reasoning_budget"] = 0
-        else:
-            if _parameters.get("reasoning_budget", 0) == 0:
-                _parameters["reasoning_budget"] = -1
-
-        reasoning_budget = _parameters.pop("reasoning_budget", 0)
+        # Thinking/reasoning 统一由 Llama-cpp Parameters 控制；未连接时默认关闭。
+        reasoning_budget = _resolve_runtime_reasoning_budget(_parameters, default_enabled=False)
 
         video_input = inference_mode == "video"
         system_prompts = "请将输入的图片序列当做视频而不是静态帧序列, " + system_prompt if video_input else system_prompt
@@ -735,9 +1535,9 @@ class llama_cpp_instruct_adv:
             if user_content and isinstance(user_content, list) and len(user_content) == 1 and user_content[0]["type"] == "text":
                 user_content = user_content[0]["text"]
             messages.append({"role": "user", "content": user_content})
-            output = LLAMA_CPP_STORAGE.llm.create_chat_completion(
+            output = _create_chat_completion(
                 messages=messages, seed=seed, reasoning_budget=reasoning_budget,
-                **_parameters
+                parameters=_parameters
             )
             out1 = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
             out2 = [out1]
@@ -764,9 +1564,9 @@ class llama_cpp_instruct_adv:
                     video_data_uri = frames_to_mp4_base64(np_frames, fps=2)
                     user_content.append({"type": "video_url", "video_url": {"url": video_data_uri}})
                     messages.append({"role": "user", "content": user_content})
-                    output = LLAMA_CPP_STORAGE.llm.create_chat_completion(
+                    output = _create_chat_completion(
                         messages=messages, seed=seed, reasoning_budget=reasoning_budget,
-                        **_parameters
+                        parameters=_parameters
                     )
                     out1 = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
                     out2 = [out1]
@@ -795,9 +1595,9 @@ class llama_cpp_instruct_adv:
                             if item.get("type") == "image_url":
                                 item["image_url"]["url"] = f"data:image/jpeg;base64,{data}"
 
-                        output = LLAMA_CPP_STORAGE.llm.create_chat_completion(
+                        output = _create_chat_completion(
                             messages=messages, seed=seed, reasoning_budget=reasoning_budget,
-                            **_parameters
+                            parameters=_parameters
                         )
                         text = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
                         out2.append(text)
@@ -818,18 +1618,18 @@ class llama_cpp_instruct_adv:
                         user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}})
 
                     messages.append({"role": "user", "content": user_content})
-                    output = LLAMA_CPP_STORAGE.llm.create_chat_completion(
+                    output = _create_chat_completion(
                         messages=messages, seed=seed, reasoning_budget=reasoning_budget,
-                        **_parameters
+                        parameters=_parameters
                     )
                     out1 = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
                     out2 = [out1]
 
-        if disable_thinking:
-            out1 = clean_think_tags(out1)
-            out2 = [clean_think_tags(s) for s in out2]
+        # 无论 reasoning 是否开启，最终输出都统一去除思考内容。
+        out1 = clean_model_output(out1)
+        out2 = [clean_model_output(s) for s in out2]
 
-        if force_offload:
+        if _should_offload_after_inference(llama_model, force_offload):
             LLAMA_CPP_STORAGE.clean()
 
         return (out1, out2)
@@ -838,10 +1638,15 @@ class llama_cpp_instruct_adv:
 class llama_cpp_text_enhancer:
     @classmethod
     def INPUT_TYPES(s):
+        _refresh_prompt_presets()
+        default_preset = (
+            text_preset_tags[1] if len(text_preset_tags) > 1
+            else (text_preset_tags[0] if text_preset_tags else "Empty - Nothing")
+        )
         return {
             "required": {
                 "llama_model": ("LLAMACPPMODEL",),
-                "preset_prompt": (text_preset_tags, {"default": text_preset_tags[1]}),
+                "preset_prompt": (text_preset_tags or ["Empty - Nothing"], {"default": default_preset}),
                 "custom_prompt": ("STRING", {"default": "", "multiline": True}),
                 "system_prompt": ("STRING", {"multiline": True, "default": ""}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff, "step": 1}),
@@ -859,42 +1664,32 @@ class llama_cpp_text_enhancer:
 
     def process(self, llama_model, preset_prompt, custom_prompt, system_prompt,
                 seed, force_offload, parameters=None):
+        _refresh_prompt_presets()
         config = llama_model
         if LLAMA_CPP_STORAGE.llm is None or LLAMA_CPP_STORAGE.current_config != config:
             print("[llama-cpp_vlm] Model not loaded or config changed. Loading...")
             LLAMA_CPP_STORAGE.clean()
             LLAMA_CPP_STORAGE.load_model(config)
 
-        disable_thinking = llama_model.get("disable_thinking", True)
+        default_parameters = {
+            "max_tokens": DEFAULT_GENERATION_PARAMETERS["max_tokens"],
+            "top_k": 60,
+            "top_p": 0.96,
+            "min_p": 0.08,
+            "temperature": 0.88,
+            "repetition_penalty": 1.15,
+            "presence_penalty": DEFAULT_GENERATION_PARAMETERS["presence_penalty"],
+        }
 
-        if parameters is None:
-            parameters = {
-                "max_tokens": 1024, "top_k": 60, "top_p": 0.96, "min_p": 0.08,
-                "typical_p": 1.0, "temperature": 0.88, "repeat_penalty": 1.15,
-                "frequency_penalty": 0.25, "mirostat_mode": 0, "mirostat_eta": 0.1,
-                "mirostat_tau": 5.0, "reasoning_budget": 0,
-            }
+        _parameters = _build_runtime_parameters(
+            config=llama_model,
+            custom_parameters=parameters,
+            defaults=default_parameters,
+        )
 
-        _parameters = parameters.copy()
-        if _parameters.get("min_p", 0) == 0:
-            _parameters.pop("min_p", None)
-
-        if disable_thinking:
-            _parameters["reasoning_budget"] = 0
-        else:
-            if _parameters.get("reasoning_budget", 0) == 0:
-                _parameters["reasoning_budget"] = -1
+        reasoning_budget = _resolve_runtime_reasoning_budget(_parameters, default_enabled=False)
 
         final_system_prompt = system_prompt.strip()
-        if disable_thinking:
-            instruction = (
-                "CRITICAL: Directly output the expanded prompt text. "
-                "Do NOT use any '<think>' tags, and bypass any internal reasoning steps entirely."
-            )
-            if final_system_prompt:
-                final_system_prompt = f"{instruction}\n\n{final_system_prompt}"
-            else:
-                final_system_prompt = instruction
 
         messages = []
         if final_system_prompt:
@@ -911,49 +1706,58 @@ class llama_cpp_text_enhancer:
 
         messages.append({"role": "user", "content": user_content})
 
-        output = LLAMA_CPP_STORAGE.llm.create_chat_completion(
-            messages=messages, seed=seed, **_parameters
+        output = _create_chat_completion(
+            messages=messages, seed=seed, reasoning_budget=reasoning_budget,
+            parameters=_parameters
         )
         out_text = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
 
-        if disable_thinking:
-            out_text = clean_think_tags(out_text)
+        # 无论 reasoning 是否开启，最终输出都统一去除思考内容。
+        out_text = clean_model_output(out_text)
 
-        if force_offload:
+        if _should_offload_after_inference(llama_model, force_offload):
             LLAMA_CPP_STORAGE.clean()
 
         return (out_text,)
 
 
 class llama_cpp_parameters:
+    """
+    Llama-cpp 运行时参数覆盖节点。
+
+    未连接本节点时，thinking 默认关闭。
+    连接本节点后，其字段覆盖模型 JSON / 节点默认生成参数；
+    thinking/reasoning 参数直接映射到 llama-cpp-python 原生接口。
+    """
+
     @classmethod
     def INPUT_TYPES(s):
         return {
             "required": {
-                "max_tokens": ("INT", {"default": 1024, "min": 0, "max": 4096, "step": 1}),
-                "top_k": ("INT", {"default": 20, "min": 0, "max": 1000, "step": 1}),
-                "top_p": ("FLOAT", {"default": 0.8, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "min_p": ("FLOAT", {"default": 0, "min": 0, "max": 1.0, "step": 0.01}),
-                "typical_p": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "temperature": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 2.0, "step": 0.01}),
-                "repeat_penalty": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.01}),
-                "frequency_penalty": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "mirostat_mode": ("INT", {"default": 0, "min": 0, "max": 2, "step": 1}),
-                "mirostat_eta": ("FLOAT", {"default": 0.1, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "mirostat_tau": ("FLOAT", {"default": 5.0, "min": 0.0, "max": 10.0, "step": 0.01}),
-                "reasoning_budget": ("INT", {
-                    "default": 0, "min": -1, "max": 32768, "step": 1,
-                    "tooltip": "0 = disabled, -1 = unlimited, >0 = limited reasoning tokens"
-                }),
+                "max_tokens": ("INT", {"default": 1024, "min": 0, "max": 327680, "step": 1}),
+                "top_k": ("INT", {"default": 40, "min": 0, "max": 1000, "step": 1}),
+                "top_p": ("FLOAT", {"default": 0.92, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "min_p": ("FLOAT", {"default": 0.05, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "temperature": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 2.0, "step": 0.01}),
+                "repetition_penalty": ("FLOAT", {"default": 1.1, "min": 0.0, "max": 10.0, "step": 0.01}),
+                "presence_penalty": ("FLOAT", {"default": 0.0, "min": -2.0, "max": 2.0, "step": 0.01}),
+                # Thinking control is exposed here because it is a per-request
+                # generation policy, not a model-loading property.
+                "enable_thinking": ("BOOLEAN", {"default": False}),
+                "reasoning_budget": ("INT", {"default": 0, "min": -1, "max": 327680, "step": 1}),
+                "preserve_thinking": ("BOOLEAN", {"default": False}),
             }
         }
+
     RETURN_TYPES = ("LLAMACPPARAMS",)
     RETURN_NAMES = ("parameters",)
     FUNCTION = "process"
     CATEGORY = "llama-cpp-vlm"
 
     def process(self, **kwargs):
-        return (kwargs,)
+        # 不在节点侧实现 reasoning sampler；直接把原生参数交给
+        # llama-cpp-python.create_chat_completion()。
+        return (dict(kwargs),)
 
 
 class llama_cpp_unload_model:
@@ -1276,9 +2080,13 @@ class remove_code_block:
 class PromptEnhancerPreset:
     @classmethod
     def INPUT_TYPES(s):
+        _refresh_prompt_presets()
+        # 动态读取 config/prompt_presets.json 与 config/prompt_presets_user.json。
+        # 同名用户预设覆盖默认预设；新增用户预设也会出现在下拉菜单。
+        preset_names = list(preset_map.keys()) or ["Empty - Nothing"]
         return {
             "required": {
-                "preset": (list(preset_map.keys()),),
+                "preset": (preset_names,),
             }
         }
     RETURN_TYPES = ("STRING",)
@@ -1287,7 +2095,10 @@ class PromptEnhancerPreset:
     CATEGORY = "llama-cpp-vlm"
 
     def main(self, preset):
+        _refresh_prompt_presets()
         if preset not in preset_map:
+            if not preset_map and preset == "Empty - Nothing":
+                return ("",)
             raise ValueError(f'Unknown preset: "{preset}"')
         return (preset_map[preset],)
 
